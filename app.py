@@ -927,7 +927,7 @@ if not st.session_state["authentifie"]:
     with col2:
         st.title("🔐 Accès Restreint")
         st.caption("Plateforme Archétype Cadrage — Portail sécurisé Cabinet QUINZE")
-        st.info("Veuillez saisir vos identifiants pour accéder à l'espace de la Ville de Saint-Laurent-du-Maroni.")
+        st.info("Veuillez saisir vos identifiants pour accéder à l'espace de la Ville de joliville.")
 
         with st.form("formulaire_connexion"):
             email = st.text_input("Adresse e-mail (Identifiant)")
