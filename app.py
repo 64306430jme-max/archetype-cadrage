@@ -962,7 +962,7 @@ supabase = init_supabase()
 # ==========================================
 st.sidebar.markdown("## ⚖️ Archétype Cadrage")
 
-collectivite = st.sidebar.text_input("Collectivité étudiée", "Ville de Saint-Laurent du Maroni")
+collectivite = st.sidebar.text_input("Collectivité étudiée", "Ville de Joliville")
 
 st.sidebar.markdown("### 1. Ingestion Balances M57")
 fichiers_balances = st.sidebar.file_uploader(
