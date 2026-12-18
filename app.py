@@ -1,26 +1,116 @@
+import datetime
 import io
+import json
+import os
 import re
 import textwrap
-import streamlit as st
-import pandas as pd
-import numpy as np
+from typing import Any, Dict, List, Optional
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import FancyBboxPatch, Rectangle
 from matplotlib.backends.backend_pdf import PdfPages
-from supabase import create_client
-from rob_generator import render_onglet_rob
+from matplotlib.patches import FancyBboxPatch, Rectangle
+import numpy as np
+import pandas as pd
+import streamlit as st
 
-# --- CONFIGURATION SUPABASE ---
-SUPABASE_URL = "https://ekndgfpbktixehdgxdmz.supabase.co"
-SUPABASE_KEY = "sb_publishable_WlJ_DtYyzOmSPl8iMIhoTQ_PXTDvW3T"
+try:
+    from supabase import create_client
+except Exception:
+    create_client = None
+
+from rob_generator import render_onglet_rob
 
 st.set_page_config(
     page_title="Archétype Cadrage — Pilotage M57 | Cabinet QUINZE",
     page_icon="⚖️",
     layout="wide"
 )
+
+# ==========================================
+# 0. AUTHENTIFICATION CENTRALISÉE SUPABASE
+# ==========================================
+from auth_portail import exiger_connexion
+
+utilisateur = exiger_connexion(
+    plateforme_slug="archetype_cadrage",
+    titre_plateforme="ARCHÉTYPE CADRAGE",
+)
+user_email = (utilisateur.get("email") or "").strip().lower()
+est_admin = bool(utilisateur.get("est_admin", False))
+
+
+def _get_secret_or_env(key: str) -> str:
+    try:
+        if key in st.secrets and st.secrets[key]:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return os.environ.get(key, "").strip()
+
+
+@st.cache_resource
+def init_supabase() -> Optional[Any]:
+    url = _get_secret_or_env("SUPABASE_URL")
+    key = _get_secret_or_env("SUPABASE_KEY")
+    if not url or not key or create_client is None:
+        return None
+    try:
+        return create_client(url, key)
+    except Exception:
+        return None
+
+
+def lister_dossiers_cadrage(client: Any, owner_email: str) -> List[Dict[str, Any]]:
+    if client is None or not owner_email:
+        return []
+    try:
+        resp = (
+            client.table("sauvegardes_outils")
+            .select("id, nom_dossier, donnees, updated_at")
+            .eq("plateforme_slug", "archetype_cadrage")
+            .eq("owner_email", owner_email.strip().lower())
+            .order("updated_at", desc=True)
+            .execute()
+        )
+        return getattr(resp, "data", None) or []
+    except Exception:
+        return []
+
+
+def sauvegarder_dossier_cadrage(client: Any, owner_email: str, nom_dossier: str, donnees: Dict[str, Any]) -> bool:
+    if client is None or not owner_email or not nom_dossier.strip():
+        return False
+    payload_clean = json.loads(json.dumps(donnees, default=str))
+    row = {
+        "plateforme_slug": "archetype_cadrage",
+        "owner_email": owner_email.strip().lower(),
+        "nom_dossier": nom_dossier.strip(),
+        "donnees": payload_clean,
+        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    try:
+        client.table("sauvegardes_outils").upsert(
+            row, on_conflict="plateforme_slug,owner_email,nom_dossier"
+        ).execute()
+        return True
+    except Exception:
+        return False
+
+
+def supprimer_dossier_cadrage(client: Any, dossier_id: str) -> bool:
+    if client is None or not dossier_id:
+        return False
+    try:
+        client.table("sauvegardes_outils").delete().eq("id", dossier_id).execute()
+        return True
+    except Exception:
+        return False
+
+
+supabase = init_supabase()
+
 
 # ==========================================
 # RÉFÉRENTIEL DES STRATES DÉMOGRAPHIQUES (DGCL / OFGL)
@@ -313,7 +403,6 @@ def parse_balance_m57(file_obj):
     debits = _to_num(df[debit_col]) if debit_col else (_to_num(df[solde_col]).abs() if solde_col else pd.Series(0.0, index=df.index))
     credits = _to_num(df[credit_col]) if credit_col else (_to_num(df[solde_col]).abs() if solde_col else pd.Series(0.0, index=df.index))
 
-    # 1. Exclusion des lignes de regroupement textuel ("Total", "Sous-total", "Classe")
     is_numeric_code = raw_comptes.str.match(r"^\d{2,}$")
     if libelle_col is not None:
         lib_lower = df[libelle_col].astype(str).str.lower()
@@ -331,7 +420,6 @@ def parse_balance_m57(file_obj):
     debits_valides = debits[valid_mask]
     credits_valides = credits[valid_mask]
 
-    # 2. Détection des comptes feuilles (imputations terminales) pour éliminer les sous-totaux hiérarchiques Hélios / Berger-Levrault / Civil
     lengths = comptes_valides.str.len()
     fixed_width = (lengths.nunique() == 1 and lengths.iloc[0] >= 5) if len(lengths) > 0 else False
     if fixed_width:
@@ -524,7 +612,6 @@ def build_tbif_pdf(
     ax.text(0.31, 0.820, f"• IIB : {iib:.1f}% (Strate : {normes_strate['iib']:.0f}%) | Désendettement : {cap_desend:.1f} ans (Strate : {normes_strate['cap_desend']:.1f} ans) | FRNG : {jours_treso_init} j.",
             fontsize=7.8, color="#1e293b")
 
-    # Bloc 1 : SIG M57
     _draw_box(ax, 0.04, 0.335, 0.48, 0.450, facecolor="#ffffff", edgecolor="#cbd5e1", lw=1.1)
     ax.add_patch(Rectangle((0.04, 0.745), 0.48, 0.04, facecolor="#1e293b", transform=ax.transAxes))
     ax.text(0.055, 0.758, "1. CASCADE DES SIG M57 & ÉPARGNE", color="white", fontsize=9, fontweight="bold")
@@ -546,7 +633,6 @@ def build_tbif_pdf(
         ax.text(0.505, y_pos, val, ha="right", fontsize=8.5, fontweight="bold" if is_bold else "normal", color=col)
         y_pos -= 0.054
 
-    # Bloc 2 : Investissement
     _draw_box(ax, 0.54, 0.653, 0.42, 0.132, facecolor="#ffffff", edgecolor="#cbd5e1", lw=1.1)
     ax.add_patch(Rectangle((0.54, 0.747), 0.42, 0.038, facecolor="#1e293b", transform=ax.transAxes))
     ax.text(0.555, 0.760, "2. INVESTISSEMENT, FCTVA & OPEX", color="white", fontsize=8.8, fontweight="bold")
@@ -561,7 +647,6 @@ def build_tbif_pdf(
         ax.text(0.945, yp, v, ha="right", fontsize=8.1, fontweight="bold", color="#0f172a")
         yp -= 0.027
 
-    # Bloc 3 : Dette, Taux d'endettement & Trésorerie
     _draw_box(ax, 0.54, 0.478, 0.42, 0.162, facecolor="#ffffff", edgecolor="#cbd5e1", lw=1.1)
     ax.add_patch(Rectangle((0.54, 0.602), 0.42, 0.038, facecolor="#1e293b", transform=ax.transAxes))
     ax.text(0.555, 0.615, "3. ENDETTEMENT & TRÉSORERIE", color="white", fontsize=8.8, fontweight="bold")
@@ -579,7 +664,6 @@ def build_tbif_pdf(
                 color="#dc2626" if is_alert_line else "#0f172a")
         yd -= 0.027
 
-    # Bloc 4 : Arbitrage DOB
     _draw_box(ax, 0.54, 0.335, 0.42, 0.130, facecolor="#ffffff", edgecolor="#cbd5e1", lw=1.1)
     ax.add_patch(Rectangle((0.54, 0.427), 0.42, 0.038, facecolor="#1e293b", transform=ax.transAxes))
     ax.text(0.555, 0.440, "4. ARBITRAGE DES SCÉNARIOS DOB", color="white", fontsize=8.8, fontweight="bold")
@@ -587,7 +671,6 @@ def build_tbif_pdf(
     ax.text(0.555, 0.374, f"2. PPI Intégrale ({ppi_base_m:.1f} M€) : Alerte bancaire", fontsize=8.0, color="#d97706", fontweight="bold")
     ax.text(0.555, 0.348, f"3. Cible Optimisée : SOUTENABLE (Ép. +{eb_2030:.1f} M€)", fontsize=8.0, color="#059669", fontweight="bold")
 
-    # Section basse : Référentiel DGCL (4 cartes)
     ax.text(0.04, 0.302, f"RÉFÉRENTIEL M57 & NORMES DE STRATE ({normes_strate['strate_nom'].upper()})",
             fontsize=9.0, fontweight="bold", color="#0f172a")
     cards = [
@@ -737,7 +820,7 @@ def build_prospective_pdf(
 
 def build_retro_pdf(
     collectivite, annees_retro, rrf_hist, drf_hist, ms_hist, eb_hist, en_hist,
-    tcma_rrf, tcma_drf, tcma_ms, poids_ms_rrf, delta_eb_5ans, 
+    tcma_rrf, tcma_drf, tcma_ms, poids_ms_rrf, delta_eb_5ans,
     equip_hist, subv_hist, fctva_hist, cess_hist, pop, normes_strate, source_reelle=False
 ):
     buf = io.BytesIO()
@@ -792,7 +875,7 @@ def build_retro_pdf(
         ratio_equip_hab = int(round((moy_equip * 1e6) / pop))
 
         ax.text(0.04, 0.565, "3. RÉTROSPECTIVE DE L'INVESTISSEMENT & MIX DE FINANCEMENT", fontsize=8.5, fontweight="bold", color="#0f172a")
-        
+
         _draw_box(ax, 0.04, 0.420, 0.44, 0.130, facecolor="#f8fafc", edgecolor="#cbd5e1", lw=1.0)
         ax.text(0.055, 0.525, "DIAGNOSTIC DE L'EFFORT D'ÉQUIPEMENT", fontsize=8.0, fontweight="bold", color="#0f172a")
         ax.text(0.055, 0.495, f"• Enveloppe moyenne exécutée : {moy_equip:.1f} M€ / an.", fontsize=7.5, color="#1e293b")
@@ -916,53 +999,42 @@ def build_retro_pdf(
 
 
 # ==========================================
-# 0. PORTAIL DE CONNEXION (AUTHENTIFICATION)
-# ==========================================
-if "authentifie" not in st.session_state:
-    st.session_state["authentifie"] = False
-
-if not st.session_state["authentifie"]:
-    st.write("<br><br><br>", unsafe_allow_html=True)
-    col1, col2, col3 = st.columns([1, 2, 1])
-    with col2:
-        st.title("🔐 Accès Restreint")
-        st.caption("Plateforme Archétype Cadrage — Portail sécurisé Cabinet QUINZE")
-        st.info("Veuillez saisir vos identifiants pour accéder à l'espace de la Ville de joliville.")
-
-        with st.form("formulaire_connexion"):
-            email = st.text_input("Adresse e-mail (Identifiant)")
-            password = st.text_input("Mot de passe", type="password")
-            submit = st.form_submit_button("Se connecter", type="primary", use_container_width=True)
-
-            if submit:
-                if (
-                    (email == "dgs@saintlaurentdumaroni.fr" and password == "SLM2026")
-                    or (email == "quinze" and password in ["15", "6430"])
-                ):
-                    st.session_state["authentifie"] = True
-                    st.rerun()
-                else:
-                    st.error("Identifiants incorrects ou accès non autorisé.")
-
-    st.stop()
-
-# ==========================================
-# CONNEXION SUPABASE
-# ==========================================
-def init_supabase():
-    try:
-        return create_client(SUPABASE_URL, SUPABASE_KEY)
-    except Exception:
-        return None
-
-supabase = init_supabase()
-
-# ==========================================
 # 1. BARRE LATÉRALE : INGESTION & PARAMÈTRES
 # ==========================================
 st.sidebar.markdown("## ⚖️ Archétype Cadrage")
+if supabase is not None:
+    st.sidebar.success(f"Sauvegarde active ({user_email})")
+else:
+    st.sidebar.info("Mode Démo Local actif")
 
-collectivite = st.sidebar.text_input("Collectivité étudiée", "Ville de Joliville")
+if "cadrage_version" not in st.session_state:
+    st.session_state.cadrage_version = 0
+v_key = st.session_state.cadrage_version
+
+if supabase is not None:
+    with st.sidebar.expander("💾 Mes collectivités enregistrées", expanded=False):
+        mes_dossiers = lister_dossiers_cadrage(supabase, user_email)
+        if mes_dossiers:
+            noms_dispo = [d["nom_dossier"] for d in mes_dossiers]
+            choix_d = st.selectbox("Dossier sauvegardé :", noms_dispo, key="cad_sel_dossier")
+            dossier_sel = next(d for d in mes_dossiers if d["nom_dossier"] == choix_d)
+            c_ld, c_dl = st.columns(2)
+            if c_ld.button("📂 Charger", use_container_width=True, key="cad_btn_load"):
+                st.session_state.cadrage_loaded_data = dossier_sel.get("donnees") or {}
+                st.session_state.cadrage_use_loaded = True
+                st.session_state.cadrage_version = v_key + 1
+                st.rerun()
+            if c_dl.button("🗑️ Supprimer", use_container_width=True, key="cad_btn_del"):
+                supprimer_dossier_cadrage(supabase, dossier_sel["id"])
+                st.success("Dossier supprimé.")
+                st.rerun()
+        else:
+            st.caption("Aucun dossier enregistré pour le moment.")
+
+loaded_data = st.session_state.get("cadrage_loaded_data") if st.session_state.get("cadrage_use_loaded") else None
+
+def_collectivite = loaded_data.get("collectivite", "Ville de Joliville") if loaded_data else "Ville de Joliville"
+collectivite = st.sidebar.text_input("Collectivité étudiée", def_collectivite, key=f"cad_col_{v_key}")
 
 st.sidebar.markdown("### 1. Ingestion Balances M57")
 fichiers_balances = st.sidebar.file_uploader(
@@ -1011,6 +1083,23 @@ if source_reelle:
     def_rar = round(rrf_ref * 0.068, -3)
     def_pop = max(500, int(round(rrf_ref / 1235.0)))
     def_etp = max(5, int(round(max(def_012, rrf_ref * 0.5) / 45176.0)))
+elif loaded_data:
+    def_fisc = float(loaded_data.get("fisc_eur", 26000000.00))
+    def_dot = float(loaded_data.get("dot_eur", 28000000.00))
+    def_serv = float(loaded_data.get("serv_eur", 7800000.00))
+    def_012 = float(loaded_data.get("ch012_eur", 38400000.00))
+    def_011 = float(loaded_data.get("ch011_eur", 13200000.00))
+    def_65 = float(loaded_data.get("ch65_eur", 4520000.00))
+    def_661 = float(loaded_data.get("ch661_eur", 1600000.00))
+    def_16 = float(loaded_data.get("cap16_eur", 3200000.00))
+    def_dette = float(loaded_data.get("dette_eur", 48513000.00))
+    def_equip = float(loaded_data.get("equip_brut_eur", 14000000.00))
+    def_dette_gar = float(loaded_data.get("dette_garantie_eur", 18500000.00))
+    def_subv_sat = float(loaded_data.get("subv_satellites_eur", 2800000.00))
+    def_frng = float(loaded_data.get("frng_init_eur", 5500000.00))
+    def_rar = float(loaded_data.get("rar_init_eur", 4200000.00))
+    def_pop = max(1, int(loaded_data.get("population", 50017)))
+    def_etp = max(1, int(loaded_data.get("effectifs_etp", 850)))
 else:
     def_fisc = 26000000.00
     def_dot = 28000000.00
@@ -1029,23 +1118,28 @@ else:
     def_pop = 50017
     def_etp = 850
 
+def_tfpb = float(loaded_data.get("taux_tfpb_actuel", 38.50)) if loaded_data else 38.50
+def_tfpb = min(80.0, max(1.0, def_tfpb))
+def_cfc = float(loaded_data.get("friction_cfc", 1.28)) if loaded_data else 1.28
+def_cfc = min(2.00, max(1.00, def_cfc))
+
 st.sidebar.markdown("### 2. Fonctionnement & Fiscalité (€)")
-fisc_eur = st.sidebar.number_input("Impôts & Taxes (Chap. 73)", min_value=0.0, value=float(def_fisc), step=100000.0, format="%.2f")
-taux_tfpb_actuel = st.sidebar.number_input("Taux communal Taxe Foncière TFPB (%)", min_value=1.0, max_value=80.0, value=38.50, step=0.10, format="%.2f")
-dot_eur = st.sidebar.number_input("Dotations & DGF (Chap. 74)", min_value=0.0, value=float(def_dot), step=100000.0, format="%.2f")
-serv_eur = st.sidebar.number_input("Produits des services & autres (70/75)", min_value=0.0, value=float(def_serv), step=50000.0, format="%.2f")
+fisc_eur = st.sidebar.number_input("Impôts & Taxes (Chap. 73)", min_value=0.0, value=float(def_fisc), step=100000.0, format="%.2f", key=f"cad_fisc_{v_key}")
+taux_tfpb_actuel = st.sidebar.number_input("Taux communal Taxe Foncière TFPB (%)", min_value=1.0, max_value=80.0, value=float(def_tfpb), step=0.10, format="%.2f", key=f"cad_tfpb_{v_key}")
+dot_eur = st.sidebar.number_input("Dotations & DGF (Chap. 74)", min_value=0.0, value=float(def_dot), step=100000.0, format="%.2f", key=f"cad_dot_{v_key}")
+serv_eur = st.sidebar.number_input("Produits des services & autres (70/75)", min_value=0.0, value=float(def_serv), step=50000.0, format="%.2f", key=f"cad_serv_{v_key}")
 rrf_eur = fisc_eur + dot_eur + serv_eur
 rendement_1pt_tfpb = ((fisc_eur * 0.65) / taux_tfpb_actuel) / 1e6 if taux_tfpb_actuel > 0 else 0.0
 st.sidebar.caption(f"RRF : **{rrf_eur / 1e6:.2f} M€** • +1 pt TFPB = **+{rendement_1pt_tfpb:.2f} M€/an**")
 
-ch012_eur = st.sidebar.number_input("Masse Salariale (Chap. 012)", min_value=0.0, value=float(def_012), step=100000.0, format="%.2f")
-ch011_eur = st.sidebar.number_input("Charges générales (Chap. 011)", min_value=0.0, value=float(def_011), step=100000.0, format="%.2f")
-ch65_eur = st.sidebar.number_input("Gestion & Subventions (Chap. 65)", min_value=0.0, value=float(def_65), step=50000.0, format="%.2f")
-ch661_eur = st.sidebar.number_input("Intérêts de la dette (Chap. 661)", min_value=0.0, value=float(def_661), step=50000.0, format="%.2f")
+ch012_eur = st.sidebar.number_input("Masse Salariale (Chap. 012)", min_value=0.0, value=float(def_012), step=100000.0, format="%.2f", key=f"cad_012_{v_key}")
+ch011_eur = st.sidebar.number_input("Charges générales (Chap. 011)", min_value=0.0, value=float(def_011), step=100000.0, format="%.2f", key=f"cad_011_{v_key}")
+ch65_eur = st.sidebar.number_input("Gestion & Subventions (Chap. 65)", min_value=0.0, value=float(def_65), step=50000.0, format="%.2f", key=f"cad_65_{v_key}")
+ch661_eur = st.sidebar.number_input("Intérêts de la dette (Chap. 661)", min_value=0.0, value=float(def_661), step=50000.0, format="%.2f", key=f"cad_661_{v_key}")
 
 st.sidebar.markdown("### 3. Dette, Trésorerie & Satellites (€)")
-cap16_eur = st.sidebar.number_input("Remboursement capital dette (Chap. 16)", min_value=0.0, value=float(def_16), step=50000.0, format="%.2f")
-dette_eur = st.sidebar.number_input("Encours de dette directe au 31/12 (€)", min_value=0.0, value=float(def_dette), step=100000.0, format="%.2f")
+cap16_eur = st.sidebar.number_input("Remboursement capital dette (Chap. 16)", min_value=0.0, value=float(def_16), step=50000.0, format="%.2f", key=f"cad_16_{v_key}")
+dette_eur = st.sidebar.number_input("Encours de dette directe au 31/12 (€)", min_value=0.0, value=float(def_dette), step=100000.0, format="%.2f", key=f"cad_det_{v_key}")
 
 with st.sidebar.expander("📅 État de la dette (Profil 2026-2030)"):
     st.caption("Optionnel : importez l'échéancier de la dette existante ou ajustez les annuités en capital (M€) pour intégrer les pics ou extinctions de prêts.")
@@ -1068,29 +1162,40 @@ with st.sidebar.expander("📅 État de la dette (Profil 2026-2030)"):
     cap16_def_m = round(cap16_eur / 1e6, 2)
     amort_hist_profil = []
     for yr_d in (2026, 2027, 2028, 2029, 2030):
-        val_def_yr = profil_dette_importe.get(yr_d, cap16_def_m) if profil_dette_importe else cap16_def_m
+        idx_yr_d = yr_d - 2026
+        if profil_dette_importe:
+            val_def_yr = profil_dette_importe.get(yr_d, cap16_def_m)
+        elif (
+            loaded_data
+            and not source_reelle
+            and isinstance(loaded_data.get("amort_hist_profil"), list)
+            and idx_yr_d < len(loaded_data["amort_hist_profil"])
+        ):
+            val_def_yr = float(loaded_data["amort_hist_profil"][idx_yr_d])
+        else:
+            val_def_yr = cap16_def_m
         val_yr = st.number_input(
             f"Capital dette existante {yr_d} (M€)",
             min_value=0.0,
             value=float(val_def_yr),
             step=0.05,
             format="%.2f",
-            key=f"cap_hist_{yr_d}"
+            key=f"cap_hist_{yr_d}_{v_key}"
         )
         amort_hist_profil.append(val_yr)
 
-dette_garantie_eur = st.sidebar.number_input("Encours de dette garantie satellites (€)", min_value=0.0, value=float(def_dette_gar), step=100000.0, format="%.2f")
-subv_satellites_eur = st.sidebar.number_input("Subventions CCAS / Satellites (dont Chap. 65)", min_value=0.0, value=float(def_subv_sat), step=50000.0, format="%.2f")
-frng_init_eur = st.sidebar.number_input("Fonds de Roulement initial — FRNG (€)", min_value=0.0, value=float(def_frng), step=100000.0, format="%.2f")
-rar_init_eur = st.sidebar.number_input("Restes à Réaliser d'investissement — RAR (€)", min_value=0.0, value=float(def_rar), step=100000.0, format="%.2f")
-equip_brut_eur = st.sidebar.number_input("Dépenses d'équipement brut N (€)", min_value=0.0, value=float(def_equip), step=100000.0, format="%.2f")
+dette_garantie_eur = st.sidebar.number_input("Encours de dette garantie satellites (€)", min_value=0.0, value=float(def_dette_gar), step=100000.0, format="%.2f", key=f"cad_dgar_{v_key}")
+subv_satellites_eur = st.sidebar.number_input("Subventions CCAS / Satellites (dont Chap. 65)", min_value=0.0, value=float(def_subv_sat), step=50000.0, format="%.2f", key=f"cad_ssat_{v_key}")
+frng_init_eur = st.sidebar.number_input("Fonds de Roulement initial — FRNG (€)", min_value=0.0, value=float(def_frng), step=100000.0, format="%.2f", key=f"cad_frng_{v_key}")
+rar_init_eur = st.sidebar.number_input("Restes à Réaliser d'investissement — RAR (€)", min_value=0.0, value=float(def_rar), step=100000.0, format="%.2f", key=f"cad_rar_{v_key}")
+equip_brut_eur = st.sidebar.number_input("Dépenses d'équipement brut N (€)", min_value=0.0, value=float(def_equip), step=100000.0, format="%.2f", key=f"cad_eq_{v_key}")
 
 st.sidebar.markdown("### 4. Démographie, RH & Contexte")
-population = st.sidebar.number_input("Population DGF actuelle (habitants)", min_value=1, value=int(def_pop), step=100)
+population = st.sidebar.number_input("Population DGF actuelle (habitants)", min_value=1, value=int(def_pop), step=100, key=f"cad_pop_{v_key}")
 normes_strate = get_normes_strate(population)
 st.sidebar.caption(f"Strate DGCL : **{normes_strate['strate_nom']}**")
-effectifs_etp = st.sidebar.number_input("Effectifs rémunérés (ETP)", min_value=1, value=int(def_etp), step=10)
-friction_cfc = st.sidebar.number_input("Coefficient de friction CFC (BTP)", min_value=1.00, max_value=2.00, value=1.28, step=0.01, format="%.2f")
+effectifs_etp = st.sidebar.number_input("Effectifs rémunérés (ETP)", min_value=1, value=int(def_etp), step=10, key=f"cad_etp_{v_key}")
+friction_cfc = st.sidebar.number_input("Coefficient de friction CFC (BTP)", min_value=1.00, max_value=2.00, value=float(def_cfc), step=0.01, format="%.2f", key=f"cad_cfc_{v_key}")
 
 # Conversions en € et M€
 drf_eur = ch012_eur + ch011_eur + ch65_eur + ch661_eur
@@ -1119,7 +1224,6 @@ jours_treso_init = int(round((frng_init_m / drf_m) * 365)) if drf_m > 0 else 0
 taux_encadrement = (effectifs_etp / population) * 1000.0
 duree_res_hist = round(min(20.0, max(8.0, (dette_m / cap16_m) if cap16_m > 0 else 14.0)), 1)
 
-# Détection d'un éventuel pic d'échéance dans le profil de dette historique
 profil_personnalise = (profil_dette_importe is not None) or (max(amort_hist_profil) - min(amort_hist_profil) > 0.05)
 if profil_personnalise:
     max_cap_val = max(amort_hist_profil)
@@ -1128,7 +1232,6 @@ if profil_personnalise:
 else:
     pic_dette_info = None
 
-# Données rétrospectives
 if len(balances_parsees) >= 2:
     annees_retro = [b["annee"] or f"Ex.{i+1}" for i, b in enumerate(balances_parsees)]
     rrf_hist = [round(b["rrf"] / 1e6, 2) for b in balances_parsees]
@@ -1161,6 +1264,7 @@ tcma_ms = ((ms_hist[-1] / ms_hist[0]) ** (1 / n_intervalles) - 1) * 100 if ms_hi
 poids_ms_rrf = (ch012_m / rrf_m * 100) if rrf_m > 0 else 0.0
 delta_eb_5ans = eb_hist[-1] - eb_hist[0]
 
+
 # ==========================================
 # 2. EN-TÊTE EXÉCUTIF, LEXIQUE & LIVRABLES PDF
 # ==========================================
@@ -1179,23 +1283,23 @@ with col_lex:
         st.markdown("---")
         st.markdown("### 1. Les grands soldes (Le compte de résultat)")
         st.markdown(f"""
-* **RRF (Recettes Réelles de Fonctionnement) :** L'argent qui rentre chaque année pour faire tourner la mairie (impôts locaux, dotations de l'État, cantine, périscolaire). Moyenne de strate : **{normes_strate['r3_rrf_hab']} €/hab**.
-* **DRF (Dépenses Réelles de Fonctionnement) :** Les dépenses courantes obligatoires (salaires des agents, électricité, entretien, subventions aux associations, intérêts des emprunts). Moyenne de strate : **{normes_strate['r1_drf_hab']} €/hab**.
-* **Épargne Brute (ou CAF) :** `RRF - DRF`. C'est l'excédent dégagé par la gestion courante. Moyenne de strate : **{normes_strate['taux_eb']:.1f} % des RRF** | **Norme de sécurité : > 10 %** (alerte sous 7 %).
-* **Épargne Nette :** `Épargne Brute - Remboursement du capital de la dette (Chap. 16)`. C'est la vraie cagnotte disponible pour payer les nouveaux investissements sans emprunter.
+- **RRF (Recettes Réelles de Fonctionnement) :** L'argent qui rentre chaque année pour faire tourner la mairie (impôts locaux, dotations de l'État, cantine, périscolaire). Moyenne de strate : **{normes_strate['r3_rrf_hab']} €/hab**.
+- **DRF (Dépenses Réelles de Fonctionnement) :** Les dépenses courantes obligatoires (salaires des agents, électricité, entretien, subventions aux associations, intérêts des emprunts). Moyenne de strate : **{normes_strate['r1_drf_hab']} €/hab**.
+- **Épargne Brute (ou CAF) :** `RRF - DRF`. C'est l'excédent dégagé par la gestion courante. Moyenne de strate : **{normes_strate['taux_eb']:.1f} % des RRF** | **Norme de sécurité : > 10 %** (alerte sous 7 %).
+- **Épargne Nette :** `Épargne Brute - Remboursement du capital de la dette (Chap. 16)`. C'est la vraie cagnotte disponible pour payer les nouveaux investissements sans emprunter.
         """)
         st.markdown("### 2. Les 4 ratios surveillés par le Préfet et les banques")
         st.markdown(f"""
-* **Taux d'endettement (Ratio R11) :** `Encours de dette / RRF`. Mesure le poids de la dette par rapport aux recettes annuelles. **Moyenne de votre strate : {normes_strate['taux_endettement']:.0f} % | Vigilance : > 90 % | Alerte : > 100 %** (la dette dépasse une année de recettes).
-* **Capacité de désendettement :** `Encours de dette / Épargne Brute`. Nombre d'années théoriques pour rembourser toute la dette. **Moyenne de votre strate : {normes_strate['cap_desend']:.1f} ans | Alerte : 10 ans | Seuil critique CRC / Refus de prêt : > 12 ans.**
-* **Indice d'Inflexibilité Budgétaire (IIB) :** Part des dépenses impossibles à couper à court terme (salaires + subventions + dette). **Moyenne de votre strate : {normes_strate['iib']:.0f} % | Vigilance : 75 % | Critique : > 85 %.**
-* **Disponibilités de trésorerie (Compte 515) :** Nombre de jours de DRF couverts par la trésorerie nette disponible (lissage mensuel par douzièmes au Trésor Public). **Équilibre normal : 15 à 25 jours | Vigilance : 10 à 15 jours | Alerte liquidité : < 10 jours** (tandis que le **FRNG** global doit idéalement couvrir **> 30 jours**).
+- **Taux d'endettement (Ratio R11) :** `Encours de dette / RRF`. Mesure le poids de la dette par rapport aux recettes annuelles. **Moyenne de votre strate : {normes_strate['taux_endettement']:.0f} % | Vigilance : > 90 % | Alerte : > 100 %** (la dette dépasse une année de recettes).
+- **Capacité de désendettement :** `Encours de dette / Épargne Brute`. Nombre d'années théoriques pour rembourser toute la dette. **Moyenne de votre strate : {normes_strate['cap_desend']:.1f} ans | Alerte : 10 ans | Seuil critique CRC / Refus de prêt : > 12 ans.**
+- **Indice d'Inflexibilité Budgétaire (IIB) :** Part des dépenses impossibles à couper à court terme (salaires + subventions + dette). **Moyenne de votre strate : {normes_strate['iib']:.0f} % | Vigilance : 75 % | Critique : > 85 %.**
+- **Disponibilités de trésorerie (Compte 515) :** Nombre de jours de DRF couverts par la trésorerie nette disponible (lissage mensuel par douzièmes au Trésor Public). **Équilibre normal : 15 à 25 jours | Vigilance : 10 à 15 jours | Alerte liquidité : < 10 jours** (tandis que le **FRNG** global doit idéalement couvrir **> 30 jours**).
         """)
         st.markdown("### 3. Les leviers de redressement & d'investissement")
         st.markdown("""
-* **Dette historique vs nouveaux emprunts :** les prêts déjà signés ont un amortissement figé (`durée résiduelle` ou échéancier réel importé), sauf négociation d'un réétalement (avec pénalité de taux/IRA).
-* **Cessions patrimoniales (Chap. 024) :** ventes de terrains ou bâtiments communaux injectant du cash direct en investissement sans emprunter.
-* **FCTVA :** Remboursement forfaitaire par l'État de la TVA payée sur les travaux (`16,404 %`), encaissé l'année suivant la dépense.
+- **Dette historique vs nouveaux emprunts :** les prêts déjà signés ont un amortissement figé (`durée résiduelle` ou échéancier réel importé), sauf négociation d'un réétalement (avec pénalité de taux/IRA).
+- **Cessions patrimoniales (Chap. 024) :** ventes de terrains ou bâtiments communaux injectant du cash direct en investissement sans emprunter.
+- **FCTVA :** Remboursement forfaitaire par l'État de la TVA payée sur les travaux (`16,404 %`), encaissé l'année suivant la dépense.
         """)
 
 pdf_retro_bytes = build_retro_pdf(
@@ -1213,6 +1317,7 @@ with col_btn1:
         mime="application/pdf",
         use_container_width=True
     )
+
 
 # ==========================================
 # 3. ONGLETS PRINCIPAUX DE L'APPLICATION
@@ -1324,7 +1429,7 @@ with onglets[0]:
     moy_equip = sum(equip_hist) / len(equip_hist) if equip_hist else 0
     moy_subv = (sum(subv_hist) + sum(fctva_hist)) / sum(equip_hist) * 100 if sum(equip_hist) > 0 else 0
     ratio_equip_hab = int(round((moy_equip * 1e6) / population))
-    
+
     with inv_c1:
         st.markdown("#### 🏗️ Diagnostic de l'effort d'équipement")
         st.info(
@@ -2059,7 +2164,6 @@ with onglets[3]:
 with onglets[4]:
     render_onglet_rob(locals())
 
-# Génération des PDF enrichis avec toutes les garanties anti-double-comptage et profil de dette
 pdf_tbif_bytes = build_tbif_pdf(
     collectivite, population, normes_strate, rrf_m, ch012_m, ch011_m, ch65_m, ch661_m,
     cap16_m, dette_m, dette_garantie_m, frng_init_m, friction_cfc, ppi_base_m,
@@ -2092,38 +2196,90 @@ with col_btn3:
         use_container_width=True
     )
 
-# ==========================================
-# 4. SAUVEGARDE CLOUD SUPABASE & DÉCONNEXION
-# ==========================================
-st.sidebar.markdown("---")
-st.sidebar.markdown("### 5. Base Cloud Supabase")
 
+# ==========================================
+# 4. SAUVEGARDE CLOUD SUPABASE (CLOISONNÉE) & VUE ADMIN
+# ==========================================
 if supabase is not None:
-    if st.sidebar.button("💾 Enregistrer la simulation", type="primary", use_container_width=True):
-        donnees = {
+    st.sidebar.markdown("---")
+    st.sidebar.markdown("### 5. Base Cloud Supabase")
+    if st.sidebar.button("💾 Enregistrer cette collectivité", type="primary", use_container_width=True, key="cad_btn_save"):
+        payload_dossier = {
             "collectivite": collectivite,
-            "taux_recettes": float(tx_bases_fisc),
-            "taux_depenses": float(tx_ms_proj),
-            "ppi_annuelle": float(ppi_base_m),
-            "observations": f"{sc_court} | Désend 2030: {cap_p[-1]:.1f}a | Disp: {jours_treso_p[-1]}j | DRF/hab: {drf_hab_p[-1]}€"
+            "fisc_eur": float(fisc_eur),
+            "taux_tfpb_actuel": float(taux_tfpb_actuel),
+            "dot_eur": float(dot_eur),
+            "serv_eur": float(serv_eur),
+            "ch012_eur": float(ch012_eur),
+            "ch011_eur": float(ch011_eur),
+            "ch65_eur": float(ch65_eur),
+            "ch661_eur": float(ch661_eur),
+            "cap16_eur": float(cap16_eur),
+            "dette_eur": float(dette_eur),
+            "amort_hist_profil": [float(v) for v in amort_hist_profil],
+            "dette_garantie_eur": float(dette_garantie_eur),
+            "subv_satellites_eur": float(subv_satellites_eur),
+            "frng_init_eur": float(frng_init_eur),
+            "rar_init_eur": float(rar_init_eur),
+            "equip_brut_eur": float(equip_brut_eur),
+            "population": int(population),
+            "effectifs_etp": int(effectifs_etp),
+            "friction_cfc": float(friction_cfc),
         }
-        try:
-            supabase.table("simulations_cadrage").insert(donnees).execute()
-            st.sidebar.success(f"Simulation sauvegardée ({collectivite}).")
-        except Exception as e:
-            st.sidebar.error(f"Erreur Supabase : {e}")
+        if sauvegarder_dossier_cadrage(supabase, user_email, collectivite, payload_dossier):
+            st.sidebar.success(f"Dossier « {collectivite} » enregistré.")
+        else:
+            st.sidebar.warning("Impossible d'enregistrer le dossier.")
 
-    with st.sidebar.expander("Historique des simulations"):
+if est_admin and supabase is not None:
+    with st.sidebar.expander("🛡️ Admin — Toutes les collectivités"):
         try:
-            res = supabase.table("simulations_cadrage").select("collectivite, taux_recettes, taux_depenses, ppi_annuelle").order("id", desc=True).limit(5).execute()
+            tous_adm = (
+                supabase.table("sauvegardes_outils")
+                .select("id, owner_email, nom_dossier, updated_at")
+                .eq("plateforme_slug", "archetype_cadrage")
+                .order("updated_at", desc=True)
+                .execute()
+                .data
+                or []
+            )
+            if not tous_adm:
+                st.caption("Aucun dossier dans sauvegardes_outils.")
+            else:
+                df_adm = pd.DataFrame(tous_adm)[["owner_email", "nom_dossier"]].rename(
+                    columns={"owner_email": "Propriétaire", "nom_dossier": "Collectivité"}
+                )
+                st.dataframe(df_adm, use_container_width=True, hide_index=True)
+                libelles_adm = [f"{r['nom_dossier']} ({r['owner_email']})" for r in tous_adm]
+                cible_adm = st.selectbox("Purger un dossier :", libelles_adm, key="adm_purge_cad_sel")
+                if st.button("🗑️ Purger ce dossier", key="adm_purge_cad_btn"):
+                    idx_adm = libelles_adm.index(cible_adm)
+                    supprimer_dossier_cadrage(supabase, tous_adm[idx_adm]["id"])
+                    st.success("Dossier purgé.")
+                    st.rerun()
+        except Exception as exc:
+            st.caption(f"Lecture sauvegardes_outils indisponible : {exc}")
+
+        st.markdown("---")
+        st.caption("Historique hérité (`simulations_cadrage`, réservé admin) :")
+        if st.button("📥 Archiver un résumé dans simulations_cadrage", use_container_width=True, key="adm_archive_legacy"):
+            donnees_legacy = {
+                "collectivite": collectivite,
+                "taux_recettes": float(tx_bases_fisc),
+                "taux_depenses": float(tx_ms_proj),
+                "ppi_annuelle": float(ppi_base_m),
+                "observations": f"{sc_court} | Désend 2030: {cap_p[-1]:.1f}a | Disp: {jours_treso_p[-1]}j | DRF/hab: {drf_hab_p[-1]}€"
+            }
+            try:
+                supabase.table("simulations_cadrage").insert(donnees_legacy).execute()
+                st.success(f"Résumé archivé ({collectivite}).")
+            except Exception as e:
+                st.error(f"Erreur Supabase : {e}")
+        try:
+            res = supabase.table("simulations_cadrage").select("collectivite, taux_recettes, taux_depenses, ppi_annuelle").order("id", desc=True).limit(10).execute()
             if res.data:
                 st.dataframe(pd.DataFrame(res.data), hide_index=True, use_container_width=True)
             else:
                 st.caption("Aucune simulation enregistrée.")
         except Exception:
             st.caption("Historique indisponible.")
-
-st.sidebar.markdown("---")
-if st.sidebar.button("🔒 Déconnexion sécurisée", use_container_width=True):
-    st.session_state["authentifie"] = False
-    st.rerun()
